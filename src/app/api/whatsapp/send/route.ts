@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server'
-import { createClient } from '@/lib/supabase/server'
+import { requireRole, toErrorResponse } from '@/lib/auth/account'
 import { sendTextMessage, sendTemplateMessage } from '@/lib/whatsapp/meta-api'
 import { decrypt, encrypt, isLegacyFormat } from '@/lib/whatsapp/encryption'
 import { supabaseAdmin } from '@/lib/flows/admin-client'
@@ -19,42 +19,13 @@ import { isMessageTemplate } from '@/lib/whatsapp/template-row-guard'
 
 export async function POST(request: Request) {
   try {
-    const supabase = await createClient()
-
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser()
-
-    if (authError || !user) {
-      return NextResponse.json(
-        { error: 'Unauthorized' },
-        { status: 401 }
-      )
-    }
+    const ctx = await requireRole('agent')
 
     // Per-user rate limit. Bucket key is scoped to this route so
     // `/broadcast` has an independent budget.
-    const limit = checkRateLimit(`send:${user.id}`, RATE_LIMITS.send)
+    const limit = checkRateLimit(`send:${ctx.userId}`, RATE_LIMITS.send)
     if (!limit.success) {
       return rateLimitResponse(limit)
-    }
-
-    // Resolve the caller's account_id. Every downstream lookup
-    // (conversation, whatsapp_config, message_templates) is account-
-    // scoped post-multi-user, so the previous `user_id` filters
-    // returned nothing for teammates who didn't author the row.
-    const { data: profile } = await supabase
-      .from('profiles')
-      .select('account_id')
-      .eq('user_id', user.id)
-      .maybeSingle()
-    const accountId = profile?.account_id as string | undefined
-    if (!accountId) {
-      return NextResponse.json(
-        { error: 'Your profile is not linked to an account.' },
-        { status: 403 },
-      )
     }
 
     const body = await request.json()
@@ -92,11 +63,11 @@ export async function POST(request: Request) {
     }
 
     // Fetch conversation and contact
-    const { data: conversation, error: convError } = await supabase
+    const { data: conversation, error: convError } = await ctx.supabase
       .from('conversations')
       .select('*, contact:contacts(*)')
       .eq('id', conversation_id)
-      .eq('account_id', accountId)
+      .eq('account_id', ctx.accountId)
       .single()
 
     if (convError || !conversation) {
@@ -124,10 +95,10 @@ export async function POST(request: Request) {
     }
 
     // Fetch and decrypt WhatsApp config
-    const { data: config, error: configError } = await supabase
+    const { data: config, error: configError } = await ctx.supabase
       .from('whatsapp_config')
       .select('*')
-      .eq('account_id', accountId)
+      .eq('account_id', ctx.accountId)
       .single()
 
     if (configError || !config) {
@@ -145,7 +116,7 @@ export async function POST(request: Request) {
     // concurrent sends both produce valid GCM ciphertexts of the same
     // plaintext, last write wins.
     if (isLegacyFormat(config.access_token)) {
-      void supabase
+      void ctx.supabase
         .from('whatsapp_config')
         .update({ access_token: encrypt(accessToken) })
         .eq('id', config.id)
@@ -165,7 +136,7 @@ export async function POST(request: Request) {
     // could quote messages they can't see by guessing UUIDs.
     let contextMessageId: string | undefined
     if (reply_to_message_id) {
-      const { data: parent, error: parentError } = await supabase
+      const { data: parent, error: parentError } = await ctx.supabase
         .from('messages')
         .select('message_id, conversation_id')
         .eq('id', reply_to_message_id)
@@ -210,10 +181,10 @@ export async function POST(request: Request) {
     // crashing the send-builder later in the stack.
     let templateRow: MessageTemplate | null = null
     if (message_type === 'template' && template_name) {
-      const { data } = await supabase
+      const { data } = await ctx.supabase
         .from('message_templates')
         .select('*')
-        .eq('account_id', accountId)
+        .eq('account_id', ctx.accountId)
         .eq('name', template_name)
         .eq('language', template_language || 'en_US')
         .maybeSingle()
@@ -296,7 +267,7 @@ export async function POST(request: Request) {
       console.log(
         `[whatsapp/send] Auto-corrected contact phone: ${sanitizedPhone} → ${workingPhone}`
       )
-      await supabase
+      await ctx.supabase
         .from('contacts')
         .update({ phone: workingPhone })
         .eq('id', contact.id)
@@ -306,7 +277,7 @@ export async function POST(request: Request) {
     // (see supabase/migrations/001_initial_schema.sql):
     //   conversation_id, sender_type, content_type, content_text,
     //   media_url, template_name, message_id, status, created_at
-    const { data: messageRecord, error: msgError } = await supabase
+    const { data: messageRecord, error: msgError } = await ctx.supabase
       .from('messages')
       .insert({
         conversation_id,
@@ -331,7 +302,7 @@ export async function POST(request: Request) {
     }
 
     // Update conversation
-    await supabase
+    await ctx.supabase
       .from('conversations')
       .update({
         last_message_text: content_text || `[${message_type}]`,
@@ -354,7 +325,7 @@ export async function POST(request: Request) {
           ended_at: new Date().toISOString(),
           end_reason: 'agent_replied',
         })
-        .eq('account_id', accountId)
+        .eq('account_id', ctx.accountId)
         .eq('contact_id', contact.id)
         .eq('status', 'active')
       if (pauseErr) {
@@ -377,10 +348,6 @@ export async function POST(request: Request) {
       whatsapp_message_id: waMessageId,
     })
   } catch (error) {
-    console.error('Error in WhatsApp send POST:', error)
-    return NextResponse.json(
-      { error: 'Failed to send message' },
-      { status: 500 }
-    )
+    return toErrorResponse(error)
   }
 }

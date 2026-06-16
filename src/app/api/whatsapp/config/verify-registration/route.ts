@@ -1,5 +1,10 @@
 import { NextResponse } from 'next/server'
-import { createClient } from '@/lib/supabase/server'
+import { requireRole, toErrorResponse } from '@/lib/auth/account'
+import {
+  checkRateLimit,
+  rateLimitResponse,
+  RATE_LIMITS,
+} from '@/lib/rate-limit'
 import { decrypt } from '@/lib/whatsapp/encryption'
 import {
   getSubscribedApps,
@@ -29,37 +34,20 @@ import {
  * what the UI badges on.
  */
 export async function GET() {
-  const supabase = await createClient()
-  const {
-    data: { user },
-    error: authError,
-  } = await supabase.auth.getUser()
-  if (authError || !user) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-  }
+  try {
+    const ctx = await requireRole('admin')
 
-  // whatsapp_config is one-row-per-account post-017. Resolve the
-  // caller's account_id so a teammate who joined an existing account
-  // sees the same registration state as the admin who set it up.
-  const { data: profile } = await supabase
-    .from('profiles')
-    .select('account_id')
-    .eq('user_id', user.id)
-    .maybeSingle()
-  const accountId = profile?.account_id as string | undefined
-  if (!accountId) {
-    return NextResponse.json({
-      live: false,
-      checks: { config_exists: false },
-      message: 'Your profile is not linked to an account.',
-    })
-  }
+    const limit = checkRateLimit(
+      `admin:verifyRegistration:${ctx.userId}`,
+      RATE_LIMITS.adminAction,
+    )
+    if (!limit.success) return rateLimitResponse(limit)
 
-  const { data: config } = await supabase
-    .from('whatsapp_config')
-    .select('*')
-    .eq('account_id', accountId)
-    .maybeSingle()
+    const { data: config } = await ctx.supabase
+      .from('whatsapp_config')
+      .select('*')
+      .eq('account_id', ctx.accountId)
+      .maybeSingle()
 
   if (!config) {
     return NextResponse.json({
@@ -145,12 +133,15 @@ export async function GET() {
     (checks.waba_subscribed_to_app ?? false) &&
     checks.locally_marked_registered
 
-  return NextResponse.json({
-    live,
-    checks,
-    errors,
-    last_registration_error: config.last_registration_error ?? null,
-    registered_at: config.registered_at ?? null,
-    subscribed_apps_at: config.subscribed_apps_at ?? null,
-  })
+    return NextResponse.json({
+      live,
+      checks,
+      errors,
+      last_registration_error: config.last_registration_error ?? null,
+      registered_at: config.registered_at ?? null,
+      subscribed_apps_at: config.subscribed_apps_at ?? null,
+    })
+  } catch (error) {
+    return toErrorResponse(error)
+  }
 }
