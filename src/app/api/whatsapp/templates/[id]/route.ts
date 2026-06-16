@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server'
-import { createClient } from '@/lib/supabase/server'
+import { requireRole, toErrorResponse } from '@/lib/auth/account'
 import { decrypt } from '@/lib/whatsapp/encryption'
 import {
   deleteMessageTemplate,
@@ -55,29 +55,7 @@ export async function PATCH(
         { status: 400 },
       )
     }
-    const supabase = await createClient()
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser()
-    if (authError || !user) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
-
-    // Resolve the caller's account_id so template + whatsapp_config
-    // lookups work for teammates who didn't author the row.
-    const { data: profile } = await supabase
-      .from('profiles')
-      .select('account_id')
-      .eq('user_id', user.id)
-      .maybeSingle()
-    const accountId = profile?.account_id as string | undefined
-    if (!accountId) {
-      return NextResponse.json(
-        { error: 'Your profile is not linked to an account.' },
-        { status: 403 },
-      )
-    }
+    const ctx = await requireRole('admin')
 
     let payload: TemplatePayload
     try {
@@ -88,11 +66,11 @@ export async function PATCH(
 
     // RLS handles ownership, but we need the existing row to read
     // meta_template_id and status — fetch explicitly.
-    const { data: existing, error: lookupErr } = await supabase
+    const { data: existing, error: lookupErr } = await ctx.supabase
       .from('message_templates')
       .select('id, name, status, meta_template_id, language')
       .eq('id', id)
-      .eq('account_id', accountId)
+      .eq('account_id', ctx.accountId)
       .maybeSingle()
     if (lookupErr || !existing) {
       return NextResponse.json({ error: 'Template not found.' }, { status: 404 })
@@ -139,10 +117,10 @@ export async function PATCH(
     const metaPayload = buildMetaTemplatePayload(payload)
 
     if (!isDryRun()) {
-      const { data: config, error: configError } = await supabase
+      const { data: config, error: configError } = await ctx.supabase
         .from('whatsapp_config')
         .select('*')
-        .eq('account_id', accountId)
+        .eq('account_id', ctx.accountId)
         .single()
       if (configError || !config) {
         return NextResponse.json(
@@ -159,7 +137,7 @@ export async function PATCH(
         })
       } catch (e) {
         const message = e instanceof Error ? e.message : 'Meta edit failed.'
-        await supabase
+        await ctx.supabase
           .from('message_templates')
           .update({
             submission_error: message,
@@ -171,7 +149,7 @@ export async function PATCH(
     }
 
     // Meta accepted the edit — status flips back to PENDING for review.
-    const { data: row, error: updErr } = await supabase
+    const { data: row, error: updErr } = await ctx.supabase
       .from('message_templates')
       .update({
         category: payload.category,
@@ -207,14 +185,7 @@ export async function PATCH(
       dry_run: isDryRun(),
     })
   } catch (error) {
-    console.error('Error editing template:', error)
-    return NextResponse.json(
-      {
-        error:
-          error instanceof Error ? error.message : 'Failed to edit template.',
-      },
-      { status: 500 },
-    )
+    return toErrorResponse(error)
   }
 }
 
@@ -230,46 +201,23 @@ export async function DELETE(
         { status: 400 },
       )
     }
-    const supabase = await createClient()
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser()
-    if (authError || !user) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
+    const ctx = await requireRole('admin')
 
-    // Same account-scoping rationale as the PATCH handler above —
-    // teammates need to be able to operate on shared templates +
-    // the shared whatsapp_config.
-    const { data: profile } = await supabase
-      .from('profiles')
-      .select('account_id')
-      .eq('user_id', user.id)
-      .maybeSingle()
-    const accountId = profile?.account_id as string | undefined
-    if (!accountId) {
-      return NextResponse.json(
-        { error: 'Your profile is not linked to an account.' },
-        { status: 403 },
-      )
-    }
-
-    const { data: existing, error: lookupErr } = await supabase
+    const { data: existing, error: lookupErr } = await ctx.supabase
       .from('message_templates')
       .select('id, name, meta_template_id')
       .eq('id', id)
-      .eq('account_id', accountId)
+      .eq('account_id', ctx.accountId)
       .maybeSingle()
     if (lookupErr || !existing) {
       return NextResponse.json({ error: 'Template not found.' }, { status: 404 })
     }
 
     if (existing.meta_template_id && !isDryRun()) {
-      const { data: config, error: configError } = await supabase
+      const { data: config, error: configError } = await ctx.supabase
         .from('whatsapp_config')
         .select('*')
-        .eq('account_id', accountId)
+        .eq('account_id', ctx.accountId)
         .single()
       if (configError || !config || !config.waba_id) {
         return NextResponse.json(
@@ -291,7 +239,7 @@ export async function DELETE(
       }
     }
 
-    const { error: delErr } = await supabase
+    const { error: delErr } = await ctx.supabase
       .from('message_templates')
       .delete()
       .eq('id', id)
@@ -306,13 +254,6 @@ export async function DELETE(
 
     return NextResponse.json({ success: true, dry_run: isDryRun() })
   } catch (error) {
-    console.error('Error deleting template:', error)
-    return NextResponse.json(
-      {
-        error:
-          error instanceof Error ? error.message : 'Failed to delete template.',
-      },
-      { status: 500 },
-    )
+    return toErrorResponse(error)
   }
 }

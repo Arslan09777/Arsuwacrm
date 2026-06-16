@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server'
-import { createClient } from '@/lib/supabase/server'
+import { requireRole, toErrorResponse } from '@/lib/auth/account'
 import { decrypt } from '@/lib/whatsapp/encryption'
 import { normalizeStatus } from '@/lib/whatsapp/template-status-normalize'
 import type { TemplateButton, TemplateSampleValues } from '@/types'
@@ -124,36 +124,12 @@ function extractSampleValues(
 
 export async function POST() {
   try {
-    const supabase = await createClient()
+    const ctx = await requireRole('admin')
 
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser()
-
-    if (authError || !user) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
-
-    // Resolve the caller's account_id — both whatsapp_config and
-    // the message_templates we sync into are account-scoped.
-    const { data: profile } = await supabase
-      .from('profiles')
-      .select('account_id')
-      .eq('user_id', user.id)
-      .maybeSingle()
-    const accountId = profile?.account_id as string | undefined
-    if (!accountId) {
-      return NextResponse.json(
-        { error: 'Your profile is not linked to an account.' },
-        { status: 403 },
-      )
-    }
-
-    const { data: config, error: configError } = await supabase
+    const { data: config, error: configError } = await ctx.supabase
       .from('whatsapp_config')
       .select('*')
-      .eq('account_id', accountId)
+      .eq('account_id', ctx.accountId)
       .single()
 
     if (configError || !config) {
@@ -236,8 +212,8 @@ export async function POST() {
         // Account tenancy + user audit, same split as the submit
         // route. account_id is NOT NULL on message_templates
         // post-017, so an INSERT without it errors.
-        account_id: accountId,
-        user_id: user.id,
+        account_id: ctx.accountId,
+        user_id: ctx.userId,
         name: t.name,
         category: normalizeCategory(t.category),
         language: t.language,
@@ -254,10 +230,10 @@ export async function POST() {
         updated_at: new Date().toISOString(),
       }
 
-      const { data: existing, error: lookupErr } = await supabase
+      const { data: existing, error: lookupErr } = await ctx.supabase
         .from('message_templates')
         .select('id')
-        .eq('account_id', accountId)
+        .eq('account_id', ctx.accountId)
         .eq('name', t.name)
         .eq('language', t.language)
         .maybeSingle()
@@ -272,7 +248,7 @@ export async function POST() {
       }
 
       if (existing?.id) {
-        const { error: updErr } = await supabase
+        const { error: updErr } = await ctx.supabase
           .from('message_templates')
           .update(row)
           .eq('id', existing.id)
@@ -286,7 +262,7 @@ export async function POST() {
           updated++
         }
       } else {
-        const { error: insErr } = await supabase
+        const { error: insErr } = await ctx.supabase
           .from('message_templates')
           .insert(row)
         if (insErr) {
@@ -310,13 +286,6 @@ export async function POST() {
       truncated: pageCount >= PAGE_CAP && nextUrl !== null,
     })
   } catch (error) {
-    console.error('Error syncing WhatsApp templates:', error)
-    return NextResponse.json(
-      {
-        error:
-          error instanceof Error ? error.message : 'Failed to sync templates',
-      },
-      { status: 500 },
-    )
+    return toErrorResponse(error)
   }
 }
