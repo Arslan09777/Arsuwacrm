@@ -7,6 +7,11 @@ import {
   verifyPhoneNumber,
 } from '@/lib/whatsapp/meta-api'
 import { encrypt, decrypt } from '@/lib/whatsapp/encryption'
+import {
+  checkRateLimit,
+  rateLimitResponse,
+  RATE_LIMITS,
+} from '@/lib/rate-limit'
 
 /**
  * Resolve the caller's account_id from their profile. Inlined here
@@ -72,6 +77,10 @@ export async function GET() {
     if (authError || !user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
+
+    // Per-user rate limit for config viewing
+    const limit = checkRateLimit(`config:get:${user.id}`, RATE_LIMITS.adminAction)
+    if (!limit.success) return rateLimitResponse(limit)
 
     const accountId = await resolveAccountId(supabase, user.id)
     if (!accountId) {
@@ -175,6 +184,10 @@ export async function POST(request: Request) {
     if (authError || !user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
+
+    // Per-user rate limit for config mutation
+    const limit = checkRateLimit(`config:post:${user.id}`, RATE_LIMITS.adminAction)
+    if (!limit.success) return rateLimitResponse(limit)
 
     const accountId = await resolveAccountId(supabase, user.id)
     if (!accountId) {
@@ -438,6 +451,10 @@ export async function DELETE() {
     if (authError || !user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
+
+    // Per-user rate limit for config deletion
+    const limit = checkRateLimit(`config:delete:${user.id}`, RATE_LIMITS.adminAction)
+    if (!limit.success) return rateLimitResponse(limit)
 
     const accountId = await resolveAccountId(supabase, user.id)
     if (!accountId) {
