@@ -1,5 +1,4 @@
 import { NextResponse } from 'next/server'
-import { createClient } from '@/lib/supabase/server'
 import { createClient as createAdminClient } from '@supabase/supabase-js'
 import {
   registerPhoneNumber,
@@ -7,29 +6,17 @@ import {
   verifyPhoneNumber,
 } from '@/lib/whatsapp/meta-api'
 import { encrypt, decrypt } from '@/lib/whatsapp/encryption'
-
-/**
- * Resolve the caller's account_id from their profile. Inlined here
- * (rather than going through `@/lib/auth/account.getCurrentAccount`)
- * because the GET handler wants to return shaped 200s for every
- * non-auth failure mode, not throw — keeping the helper minimal lets
- * the existing response branches stay as-is.
- *
- * Returns null if the user has no profile or no account; callers
- * should treat that the same as "not connected".
- */
-async function resolveAccountId(
-  supabase: Awaited<ReturnType<typeof createClient>>,
-  userId: string,
-): Promise<string | null> {
-  const { data, error } = await supabase
-    .from('profiles')
-    .select('account_id')
-    .eq('user_id', userId)
-    .maybeSingle()
-  if (error || !data?.account_id) return null
-  return data.account_id as string
-}
+import {
+  requireRole,
+  getCurrentAccount,
+  toErrorResponse,
+  ForbiddenError,
+} from '@/lib/auth/account'
+import {
+  checkRateLimit,
+  rateLimitResponse,
+  RATE_LIMITS,
+} from '@/lib/rate-limit'
 
 // Lazy-initialised service-role client. We need it to detect a
 // phone_number_id already claimed by a *different* user — under RLS,
@@ -62,33 +49,19 @@ function supabaseAdmin() {
  */
 export async function GET() {
   try {
-    const supabase = await createClient()
+    const ctx = await getCurrentAccount()
 
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser()
+    // Per-user limit on diagnostic checks.
+    const limit = checkRateLimit(
+      `admin:config:get:${ctx.userId}`,
+      RATE_LIMITS.adminAction,
+    )
+    if (!limit.success) return rateLimitResponse(limit)
 
-    if (authError || !user) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
-
-    const accountId = await resolveAccountId(supabase, user.id)
-    if (!accountId) {
-      return NextResponse.json(
-        {
-          connected: false,
-          reason: 'no_account',
-          message: 'Your profile is not linked to an account.',
-        },
-        { status: 200 },
-      )
-    }
-
-    const { data: config, error: configError } = await supabase
+    const { data: config, error: configError } = await ctx.supabase
       .from('whatsapp_config')
       .select('phone_number_id, access_token, status')
-      .eq('account_id', accountId)
+      .eq('account_id', ctx.accountId)
       .maybeSingle()
 
     if (configError) {
@@ -148,12 +121,20 @@ export async function GET() {
         { status: 200 }
       )
     }
-  } catch (error) {
-    console.error('Error in WhatsApp config GET:', error)
-    return NextResponse.json(
-      { connected: false, reason: 'unknown', message: 'Internal server error' },
-      { status: 500 }
-    )
+  } catch (err) {
+    // If it's a ForbiddenError with "Profile is not linked to an account",
+    // we want to return the shaped 200 response the UI expects.
+    if (err instanceof ForbiddenError && err.message.includes('not linked to an account')) {
+      return NextResponse.json(
+        {
+          connected: false,
+          reason: 'no_account',
+          message: 'Your profile is not linked to an account.',
+        },
+        { status: 200 },
+      )
+    }
+    return toErrorResponse(err)
   }
 }
 
@@ -165,24 +146,14 @@ export async function GET() {
  */
 export async function POST(request: Request) {
   try {
-    const supabase = await createClient()
+    const ctx = await requireRole('admin')
 
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser()
-
-    if (authError || !user) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
-
-    const accountId = await resolveAccountId(supabase, user.id)
-    if (!accountId) {
-      return NextResponse.json(
-        { error: 'Your profile is not linked to an account.' },
-        { status: 403 },
-      )
-    }
+    // Per-user limit on admin-class mutations.
+    const limit = checkRateLimit(
+      `admin:config:post:${ctx.userId}`,
+      RATE_LIMITS.adminAction,
+    )
+    if (!limit.success) return rateLimitResponse(limit)
 
     const body = await request.json()
     const { phone_number_id, waba_id, access_token, verify_token, pin } = body
@@ -214,7 +185,7 @@ export async function POST(request: Request) {
       .from('whatsapp_config')
       .select('account_id')
       .eq('phone_number_id', phone_number_id)
-      .neq('account_id', accountId)
+      .neq('account_id', ctx.accountId)
       .maybeSingle()
 
     if (claimedError) {
@@ -272,10 +243,10 @@ export async function POST(request: Request) {
     // Look up any pre-existing row for this account so we know whether
     // this number is already registered with Meta — if so we can skip
     // /register when the user didn't provide a PIN this time around.
-    const { data: existing } = await supabase
+    const { data: existing } = await ctx.supabase
       .from('whatsapp_config')
       .select('id, registered_at, phone_number_id')
-      .eq('account_id', accountId)
+      .eq('account_id', ctx.accountId)
       .maybeSingle()
 
     const sameNumber =
@@ -360,10 +331,10 @@ export async function POST(request: Request) {
     }
 
     if (existing) {
-      const { error: updateError } = await supabase
+      const { error: updateError } = await ctx.supabase
         .from('whatsapp_config')
         .update(baseRow)
-        .eq('account_id', accountId)
+        .eq('account_id', ctx.accountId)
 
       if (updateError) {
         console.error('Error updating whatsapp_config:', updateError)
@@ -377,11 +348,11 @@ export async function POST(request: Request) {
       // (NOT NULL post-017, UNIQUE so duplicates trip the constraint
       // up-front), `user_id` is the audit column identifying which
       // member of the account saved the config.
-      const { error: insertError } = await supabase
+      const { error: insertError } = await ctx.supabase
         .from('whatsapp_config')
         .insert({
-          account_id: accountId,
-          user_id: user.id,
+          account_id: ctx.accountId,
+          user_id: ctx.userId,
           ...baseRow,
         })
 
@@ -413,9 +384,8 @@ export async function POST(request: Request) {
       registered: true,
       phone_info: phoneInfo,
     })
-  } catch (error) {
-    console.error('Error in WhatsApp config POST:', error)
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
+  } catch (err) {
+    return toErrorResponse(err)
   }
 }
 
@@ -428,29 +398,19 @@ export async function POST(request: Request) {
  */
 export async function DELETE() {
   try {
-    const supabase = await createClient()
+    const ctx = await requireRole('admin')
 
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser()
+    // Per-user limit on admin-class mutations.
+    const limit = checkRateLimit(
+      `admin:config:delete:${ctx.userId}`,
+      RATE_LIMITS.adminAction,
+    )
+    if (!limit.success) return rateLimitResponse(limit)
 
-    if (authError || !user) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
-
-    const accountId = await resolveAccountId(supabase, user.id)
-    if (!accountId) {
-      return NextResponse.json(
-        { error: 'Your profile is not linked to an account.' },
-        { status: 403 },
-      )
-    }
-
-    const { error: deleteError } = await supabase
+    const { error: deleteError } = await ctx.supabase
       .from('whatsapp_config')
       .delete()
-      .eq('account_id', accountId)
+      .eq('account_id', ctx.accountId)
 
     if (deleteError) {
       console.error('Error deleting whatsapp_config:', deleteError)
@@ -461,8 +421,7 @@ export async function DELETE() {
     }
 
     return NextResponse.json({ success: true })
-  } catch (error) {
-    console.error('Error in WhatsApp config DELETE:', error)
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
+  } catch (err) {
+    return toErrorResponse(err)
   }
 }
