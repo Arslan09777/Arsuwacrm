@@ -1,10 +1,15 @@
 import { NextResponse } from 'next/server'
-import { createClient } from '@/lib/supabase/server'
 import { decrypt } from '@/lib/whatsapp/encryption'
 import {
   getSubscribedApps,
   verifyPhoneNumber,
 } from '@/lib/whatsapp/meta-api'
+import {
+  requireRole,
+  toErrorResponse,
+  ForbiddenError,
+} from '@/lib/auth/account'
+import { checkRateLimit, rateLimitResponse, RATE_LIMITS } from '@/lib/rate-limit'
 
 /**
  * GET /api/whatsapp/config/verify-registration
@@ -29,33 +34,33 @@ import {
  * what the UI badges on.
  */
 export async function GET() {
-  const supabase = await createClient()
-  const {
-    data: { user },
-    error: authError,
-  } = await supabase.auth.getUser()
-  if (authError || !user) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-  }
-
-  // whatsapp_config is one-row-per-account post-017. Resolve the
-  // caller's account_id so a teammate who joined an existing account
-  // sees the same registration state as the admin who set it up.
-  const { data: profile } = await supabase
-    .from('profiles')
-    .select('account_id')
-    .eq('user_id', user.id)
-    .maybeSingle()
-  const accountId = profile?.account_id as string | undefined
-  if (!accountId) {
-    return NextResponse.json({
-      live: false,
-      checks: { config_exists: false },
-      message: 'Your profile is not linked to an account.',
+  try {
+    const ctx = await requireRole('viewer').catch((err) => {
+      if (
+        err instanceof ForbiddenError &&
+        err.message === 'Profile is not linked to an account'
+      ) {
+        return {
+          noAccount: true,
+        } as const
+      }
+      throw err
     })
-  }
 
-  const { data: config } = await supabase
+    if ('noAccount' in ctx) {
+      return NextResponse.json({
+        live: false,
+        checks: { config_exists: false },
+        message: 'Your profile is not linked to an account.',
+      })
+    }
+
+    const { supabase, accountId, userId } = ctx
+
+    const ratelimit = checkRateLimit(userId, RATE_LIMITS.adminAction)
+    if (!ratelimit.success) return rateLimitResponse(ratelimit)
+
+    const { data: config } = await supabase
     .from('whatsapp_config')
     .select('*')
     .eq('account_id', accountId)
@@ -153,4 +158,7 @@ export async function GET() {
     registered_at: config.registered_at ?? null,
     subscribed_apps_at: config.subscribed_apps_at ?? null,
   })
+  } catch (error) {
+    return toErrorResponse(error)
+  }
 }
