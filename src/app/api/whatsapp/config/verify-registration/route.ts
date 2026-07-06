@@ -1,10 +1,14 @@
 import { NextResponse } from 'next/server'
-import { createClient } from '@/lib/supabase/server'
 import { decrypt } from '@/lib/whatsapp/encryption'
 import {
   getSubscribedApps,
   verifyPhoneNumber,
 } from '@/lib/whatsapp/meta-api'
+import {
+  getCurrentAccount,
+  toErrorResponse,
+  ForbiddenError,
+} from '@/lib/auth/account'
 
 /**
  * GET /api/whatsapp/config/verify-registration
@@ -29,33 +33,10 @@ import {
  * what the UI badges on.
  */
 export async function GET() {
-  const supabase = await createClient()
-  const {
-    data: { user },
-    error: authError,
-  } = await supabase.auth.getUser()
-  if (authError || !user) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-  }
+  try {
+    const { supabase, accountId } = await getCurrentAccount()
 
-  // whatsapp_config is one-row-per-account post-017. Resolve the
-  // caller's account_id so a teammate who joined an existing account
-  // sees the same registration state as the admin who set it up.
-  const { data: profile } = await supabase
-    .from('profiles')
-    .select('account_id')
-    .eq('user_id', user.id)
-    .maybeSingle()
-  const accountId = profile?.account_id as string | undefined
-  if (!accountId) {
-    return NextResponse.json({
-      live: false,
-      checks: { config_exists: false },
-      message: 'Your profile is not linked to an account.',
-    })
-  }
-
-  const { data: config } = await supabase
+    const { data: config } = await supabase
     .from('whatsapp_config')
     .select('*')
     .eq('account_id', accountId)
@@ -145,12 +126,26 @@ export async function GET() {
     (checks.waba_subscribed_to_app ?? false) &&
     checks.locally_marked_registered
 
-  return NextResponse.json({
-    live,
-    checks,
-    errors,
-    last_registration_error: config.last_registration_error ?? null,
-    registered_at: config.registered_at ?? null,
-    subscribed_apps_at: config.subscribed_apps_at ?? null,
-  })
+    return NextResponse.json({
+      live,
+      checks,
+      errors,
+      last_registration_error: config.last_registration_error ?? null,
+      registered_at: config.registered_at ?? null,
+      subscribed_apps_at: config.subscribed_apps_at ?? null,
+    })
+  } catch (error) {
+    if (
+      error instanceof ForbiddenError &&
+      error.message === 'Profile is not linked to an account'
+    ) {
+      return NextResponse.json({
+        live: false,
+        checks: { config_exists: false },
+        message: 'Your profile is not linked to an account.',
+      })
+    }
+    console.error('Error in WhatsApp config verify-registration GET:', error)
+    return toErrorResponse(error)
+  }
 }
