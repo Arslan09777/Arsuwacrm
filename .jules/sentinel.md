@@ -1,0 +1,4 @@
+## 2025-05-22 - [Broken Function Level Authorization in WhatsApp Config]
+**Vulnerability:** The `whatsapp/config` POST and DELETE endpoints were missing explicit 'admin' role enforcement, relying only on general account linkage. This allowed users with lower roles (like 'viewer' or 'agent') to potentially modify or reset the system's WhatsApp connection if they bypassed the UI.
+**Learning:** In a multi-tenant application with granular RBAC, every mutating endpoint must explicitly verify the required role. Permissive GET handlers (used for diagnostic UI states) should not set the baseline for POST/DELETE handlers.
+**Prevention:** Always use `requireRole('admin')` or `requireRole('agent')` for mutating API routes. Standardize on shared auth helpers that enforce these checks and provide consistent error responses.
